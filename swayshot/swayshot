@@ -77,8 +77,9 @@ if [ "$MODE" = "all" ]; then
     echo "Saved: $FILEPATH"
 
 elif [ "$MODE" = "select" ]; then
-    # For select: let user immediately select area, then (optionally) wait DELAY seconds BEFORE capture
-    TMPFILE="/tmp/swappy_$$.png"
+    TMPFILE="$(mktemp /tmp/swayshot_XXXXXX.png)"
+    trap 'rm -f "$TMPFILE"' EXIT
+
     # get geometry from slurp first (user selects now)
     GEOM="$(slurp)"
 
@@ -89,18 +90,16 @@ elif [ "$MODE" = "select" ]; then
 
     # capture the previously selected geometry
     grim -g "$GEOM" "$TMPFILE"
-    swappy -f "$TMPFILE"
 
-    # Find latest swappy file (usually saved as $HOME/swappy-*.png)
-    LATEST=$(ls -t "$HOME"/swappy-*.png 2>/dev/null | head -n1)
-    if [ -f "$LATEST" ]; then
-        mv "$LATEST" "$FILEPATH"
-        wl-copy < "$FILEPATH"
-        notify-send "Screenshot saved and copied to clipboard" "$FILEPATH" -i "$FILEPATH"
-        echo "Saved & copied: $FILEPATH"
-    else
-        notify-send -i dialog-warning "Screenshot canceled..."
-        echo "No screenshot saved."
+    # save button in swappy writes directly to $FILEPATH
+    swappy -f "$TMPFILE" -o "$FILEPATH" || true
+
+    # swappy closed without saving -> keep the unedited screenshot
+    if [ ! -s "$FILEPATH" ]; then
+        cp "$TMPFILE" "$FILEPATH"
     fi
-    rm -f "$TMPFILE"
+
+    wl-copy < "$FILEPATH"
+    notify-send "Screenshot saved and copied to clipboard" "$FILEPATH" -i "$FILEPATH"
+    echo "Saved & copied: $FILEPATH"
 fi
