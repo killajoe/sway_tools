@@ -2,7 +2,7 @@
 
 # swaycast - very simple Screencast helper for Sway
 #
-# Copyright (C) 2025 joekamprad
+# Copyright (C) 2026 joekamprad
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # needed packages: sudo pacman -Syu --needed slurp wf-recorder xdg-user-dirs libnotify libpulse
