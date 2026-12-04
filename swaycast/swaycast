@@ -5,25 +5,24 @@
 # Copyright (C) 2025 joekamprad
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# needed packages: sudo pacman -Syu --needed slurp wf-recorder xdg-user-dirs inotify-tools
+# needed packages: sudo pacman -Syu --needed slurp wf-recorder xdg-user-dirs libnotify libpulse
 # this tool lets you select rectangle area of your screen [swaycast], and start recording that area.
-# to also include audio use [swaycast audio]
+# to also include audio use [swaycast audio]  (automatic: mic + desktop sound mixed, if available)
 # to stop press [swaycast stop] or use: swaycast stop
 # help: swaycast help
 
 LOGFILE="/tmp/swaycast.log"
 mkdir -p "$(dirname "$LOGFILE")"
+
+# Save original stdout/stderr (fd 3/4) for help and error messages, then log everything else
+exec 3>&1 4>&2
 exec >>"$LOGFILE" 2>&1
 
 PIDFILE="/tmp/wf-recorder.pid"
-AUDIOFLAG="/tmp/wf-recorder.audio"
-
-# Save original stdout/stderr for help and error messages
-ORIG_STDOUT=$(tty)
-ORIG_STDERR=$(tty)
+MIX_SINK="swaycast_mix"
 
 # === Check required dependencies ===
-REQUIRED_PKGS=(slurp wf-recorder xdg-user-dirs inotify-tools libnotify)
+REQUIRED_PKGS=(slurp wf-recorder xdg-user-dirs libnotify libpulse)
 
 missing=()
 for pkg in "${REQUIRED_PKGS[@]}"; do
@@ -33,84 +32,170 @@ for pkg in "${REQUIRED_PKGS[@]}"; do
 done
 
 if (( ${#missing[@]} > 0 )); then
-  # Desktop-Benachrichtigung
   notify-send -u critical -i dialog-error \
     "Missing dependencies for swaycast" \
-    "Please install: ${missing[*]}"
-
-  # Ausgabe auf stderr
-  echo "Error: Missing dependencies: ${missing[*]}" >&2
+    "Please install: ${missing[*]}" 2>/dev/null
+  echo "Error: Missing dependencies: ${missing[*]}" >&4
   exit 1
 fi
 # ====================================
 
 # --- Option handling ---
-if [[ $# -gt 0 ]]; then
-    case "$1" in
-        help|--help)
-            cat << EOF >"$ORIG_STDOUT"
+CMD="$1"
+AUDIO_MODE="${2:-auto}"
+
+if [[ -n "$CMD" ]]; then
+  case "$CMD" in
+    help|--help)
+      cat << 'EOF' >&3
 Swaycast - Screencast script for Sway
 Source: https://github.com/killajoe/sway_tools/tree/main/swaycast
 Copyright (C) 2025 joekamprad
 License: GPL-3.0-or-later
 
-Usage: swaycast [audio|stop|help]
+Usage: swaycast [audio [auto|mic|desktop]|stop|help]
 
 Options:
-  audio      Record with audio
-  stop       Stop current recording
-  help       Show this help message
+  audio            Record with audio, source is detected automatically:
+                   microphone + desktop sound are mixed if both exist,
+                   otherwise whatever is available, otherwise video only
+  audio mic        Record microphone only
+  audio desktop    Record desktop sound only
+  stop             Stop current recording
+  help             Show this help message
 
 Notes:
   - Use '--release' in Sway keybindings to avoid multiple slurp overlays
   - Notifications are handled with notify-send
+  - Use headphones when mixing mic + desktop sound to avoid echo
+  - Log file: /tmp/swaycast.log
 
 Example Sway config bindings:
 
 # Start recording (select area)
-bindsym --release \$mod+Shift+y exec \$HOME/.config/sway/scripts/swaycast
+bindsym --release $mod+Shift+y exec $HOME/.config/sway/scripts/swaycast
 
 # Start recording (select area, with audio)
-bindsym --release \$mod+Shift+a exec \$HOME/.config/sway/scripts/swaycast audio
+bindsym --release $mod+Shift+a exec $HOME/.config/sway/scripts/swaycast audio
 
 # Stop recording
-bindsym --release \$mod+Shift+x exec \$HOME/.config/sway/scripts/swaycast stop
+bindsym --release $mod+Shift+x exec $HOME/.config/sway/scripts/swaycast stop
 
 EOF
-            exit 0
-            ;;
-        audio|stop)
-            # valid options, continue
-            ;;
+      exit 0
+      ;;
+    audio)
+      case "$AUDIO_MODE" in
+        auto|mic|desktop) ;;
         *)
-            echo "Error: Unknown option '$1'" >"$ORIG_STDERR"
-            exit 1
-            ;;
-    esac
+          echo "Error: Unknown audio mode '$AUDIO_MODE' (use auto, mic or desktop)" >&4
+          exit 1
+          ;;
+      esac
+      ;;
+    stop)
+      ;;
+    *)
+      echo "Error: Unknown option '$CMD'" >&4
+      exit 1
+      ;;
+  esac
 fi
 
 # --- Stop recording ---
-if [[ "$1" == "stop" ]]; then
+if [[ "$CMD" == "stop" ]]; then
   PID=$(cat "$PIDFILE" 2>/dev/null)
-  if [ -n "$PID" ]; then
-    kill "$PID"
-    if [[ -f "$AUDIOFLAG" ]]; then
-      notify-send -i media-playback-stop "Screencast (with audio) stopped" "finalizing file, please wait..."
-      rm -f "$AUDIOFLAG"
-    else
-      notify-send -i media-playback-stop "Screencast stopped" "finalizing file, please wait..."
-    fi
-    rm -f "$PIDFILE"
+  if [[ -n "$PID" ]] && kill -0 "$PID" 2>/dev/null; then
+    # SIGINT lets wf-recorder finalize the file properly.
+    # The running swaycast instance does the cleanup and final notification.
+    kill -INT "$PID"
+    notify-send -i media-playback-stop "Screencast stopped" "finalizing file, please wait..."
   else
+    rm -f "$PIDFILE"
     notify-send -i dialog-error "No running Screencast found"
   fi
   exit 0
 fi
 
+# --- Refuse to start twice ---
+OLD_PID=$(cat "$PIDFILE" 2>/dev/null)
+if [[ -n "$OLD_PID" ]] && kill -0 "$OLD_PID" 2>/dev/null; then
+  notify-send -i dialog-warning "Screencast already running" "stop it first with: swaycast stop"
+  exit 1
+fi
+
+# === Audio helpers ===
+list_sources() {
+  pactl list short sources 2>/dev/null | awk '{print $2}'
+}
+
+# Real input device (microphone). Ignores the unresolved @DEFAULT_SOURCE@ placeholder.
+find_mic() {
+  local def cand
+  def=$(pactl get-default-source 2>/dev/null)
+  if [[ -n "$def" && "$def" != @* && "$def" != *.monitor ]] \
+     && list_sources | grep -qxF -- "$def"; then
+    echo "$def"
+    return 0
+  fi
+  cand=$(list_sources | grep -v '\.monitor$' | head -n1)
+  [[ -n "$cand" ]] && echo "$cand"
+}
+
+# Desktop sound = monitor of the default sink, else first monitor
+find_desktop() {
+  local sink cand
+  sink=$(pactl get-default-sink 2>/dev/null)
+  if [[ -n "$sink" && "$sink" != @* ]] \
+     && list_sources | grep -qxF -- "${sink}.monitor"; then
+    echo "${sink}.monitor"
+    return 0
+  fi
+  cand=$(list_sources | grep '\.monitor$' | grep -v "^${MIX_SINK}" | head -n1)
+  [[ -n "$cand" ]] && echo "$cand"
+}
+
+# Remove our temporary mix sink + loopbacks (also cleans leftovers of a crashed run)
+unload_mix() {
+  pactl list short modules 2>/dev/null \
+    | awk -v n="$MIX_SINK" '$0 ~ n {print $1}' \
+    | sort -rn \
+    | while read -r id; do
+        pactl unload-module "$id" 2>/dev/null
+      done
+}
+
+# Create a null sink and loop mic ($1) and desktop ($2) into it
+setup_mix() {
+  unload_mix
+  pactl load-module module-null-sink \
+    sink_name="$MIX_SINK" \
+    sink_properties=device.description="$MIX_SINK" >/dev/null || return 1
+  pactl load-module module-loopback source="$1" sink="$MIX_SINK" latency_msec=60 >/dev/null \
+    || { unload_mix; return 1; }
+  pactl load-module module-loopback source="$2" sink="$MIX_SINK" latency_msec=60 >/dev/null \
+    || { unload_mix; return 1; }
+  return 0
+}
+# ====================
+
+# --- Cleanup (runs on every exit of the recording instance) ---
+PID=""
+cleanup() {
+  if [[ -n "$PID" ]] && kill -0 "$PID" 2>/dev/null; then
+    kill -INT "$PID" 2>/dev/null
+    wait "$PID" 2>/dev/null
+  fi
+  unload_mix
+  rm -f "$PIDFILE"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+
 # --- Prepare target filename ---
 VIDEOS_DIR=$(xdg-user-dir VIDEOS 2>/dev/null)
 if [ -z "$VIDEOS_DIR" ]; then
-    VIDEOS_DIR="$HOME/Videos"
+  VIDEOS_DIR="$HOME/Videos"
 fi
 
 SCREENCAST_DIR="$VIDEOS_DIR/screencasts"
@@ -122,47 +207,89 @@ TARGET="$SCREENCAST_DIR/$FILENAME"
 # --- Select recording area ---
 SEL=$(slurp)
 if [[ -z "$SEL" ]]; then
-    notify-send -i dialog-error "No area selected" "Recording cancelled."
-    exit 1
+  notify-send -i dialog-error "No area selected" "Recording cancelled."
+  exit 1
 fi
 
 # Multi-display safe: strip output prefix if present
 GEOM=$(echo "$SEL" | sed 's/^[^:]*://')
 
-# --- Build command ---
-if [[ "$1" == "audio" ]]; then
-  wf-recorder -g "$GEOM" -f "$TARGET" --audio &
-  touch "$AUDIOFLAG"
-else
-  wf-recorder -g "$GEOM" -f "$TARGET" &
-  rm -f "$AUDIOFLAG"
+# --- Audio setup ---
+AUDIO_ARGS=()
+AUDIO_DESC=""
+
+if [[ "$CMD" == "audio" ]]; then
+  MIC=""
+  DESK=""
+  [[ "$AUDIO_MODE" != "desktop" ]] && MIC=$(find_mic)
+  [[ "$AUDIO_MODE" != "mic" ]]     && DESK=$(find_desktop)
+
+  AUDIO_SRC=""
+  if [[ -n "$MIC" && -n "$DESK" ]]; then
+    if setup_mix "$MIC" "$DESK"; then
+      AUDIO_SRC="${MIX_SINK}.monitor"
+      AUDIO_DESC="microphone + desktop sound"
+    else
+      echo "Mixing failed, falling back to desktop sound only"
+      AUDIO_SRC="$DESK"
+      AUDIO_DESC="desktop sound"
+    fi
+  elif [[ -n "$MIC" ]]; then
+    AUDIO_SRC="$MIC"
+    AUDIO_DESC="microphone"
+  elif [[ -n "$DESK" ]]; then
+    AUDIO_SRC="$DESK"
+    AUDIO_DESC="desktop sound"
+  fi
+
+  if [[ -n "$AUDIO_SRC" ]]; then
+    AUDIO_ARGS=(--audio="$AUDIO_SRC")
+    echo "Audio: $AUDIO_DESC (source: $AUDIO_SRC, mic: ${MIC:-none}, desktop: ${DESK:-none})"
+  else
+    notify-send -i dialog-warning "Screencast: no audio source found" "Recording video only"
+  fi
 fi
 
-PID=$!
-
-notify-send -i media-record "Screencast running" "stop with shortcut <b>mod+shift+X</b> or kill $PID"
-
-# Save PID
-echo $PID > "$PIDFILE"
-
-# Wait for recording to finish
-wait $PID
-
-# Wait until file is fully written/closed
-last_size=0
-for i in {1..30}; do
-  size=$(stat -c %s "$TARGET" 2>/dev/null || echo 0)
-  if [[ "$size" -eq "$last_size" && "$size" -gt 0 ]]; then
-    break
-  fi
-  last_size=$size
+# --- Start recorder; returns 0 if it is still alive after a short moment ---
+start_recorder() {
+  wf-recorder -g "$GEOM" -f "$TARGET" "$@" &
+  PID=$!
+  echo "$PID" > "$PIDFILE"
   sleep 1
-done
+  kill -0 "$PID" 2>/dev/null
+}
+
+if ! start_recorder "${AUDIO_ARGS[@]}"; then
+  if (( ${#AUDIO_ARGS[@]} > 0 )); then
+    # Audio setup failed, retry once without audio instead of giving up
+    echo "wf-recorder failed with audio, retrying without audio"
+    unload_mix
+    rm -f "$TARGET"
+    AUDIO_DESC=""
+    notify-send -u normal -i dialog-warning "Screencast: audio failed" "Retrying with video only"
+    if ! start_recorder; then
+      notify-send -u critical -i dialog-error "Screencast failed" "see $LOGFILE"
+      exit 1
+    fi
+  else
+    notify-send -u critical -i dialog-error "Screencast failed" "see $LOGFILE"
+    exit 1
+  fi
+fi
+
+if [[ -n "$AUDIO_DESC" ]]; then
+  notify-send -i media-record "Screencast running ($AUDIO_DESC)" "stop with shortcut <b>mod+shift+X</b> or kill $PID"
+else
+  notify-send -i media-record "Screencast running" "stop with shortcut <b>mod+shift+X</b> or kill $PID"
+fi
+
+# Wait for recording to finish (wf-recorder has closed the file when it exits)
+wait "$PID"
+PID=""
 
 # Final notification (different text if audio was enabled)
-if [[ -f "$AUDIOFLAG" ]]; then
-  notify-send -i document-save "Screencast (with audio) saved" "$TARGET"
-  rm -f "$AUDIOFLAG"
+if [[ -n "$AUDIO_DESC" ]]; then
+  notify-send -i document-save "Screencast (with audio: $AUDIO_DESC) saved" "$TARGET"
 else
   notify-send -i document-save "Screencast saved" "$TARGET"
 fi
