@@ -21,12 +21,11 @@ gsettings set "$gnome_schema" font-name "$font_name"
 GTK3_CONFIG="$HOME/.config/gtk-3.0/settings.ini"
 
 if [ -f "$GTK3_CONFIG" ]; then
-    # Filters out whether the row is set to 1 (true)
-    PREFER_DARK=$(grep 'gtk-application-prefer-dark-theme' "$GTK3_CONFIG" | cut -d'=' -f2 | tr -d '[:space:]')
+    # Filters out whether the row is set to 1 or true (case-insensitive)
+    PREFER_DARK=$(grep '^gtk-application-prefer-dark-theme' "$GTK3_CONFIG" | cut -d'=' -f2 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
 
-    if [ "$PREFER_DARK" = "1" ]; then
-        gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark'
-    else
-        gsettings set org.gnome.desktop.interface color-scheme 'default'
-    fi
+    case "$PREFER_DARK" in
+        1|true) gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' ;;
+        *)      gsettings set org.gnome.desktop.interface color-scheme 'default' ;;
+    esac
 fi
