@@ -2,7 +2,7 @@
 #
 # swayshot - Unified Screenshot helper for Sway
 #
-# Copyright (C) 2025 Johannes Kamprad
+# Copyright (C) 2026 Johannes Kamprad
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -78,24 +78,29 @@ if [ "$MODE" = "all" ]; then
 
 elif [ "$MODE" = "select" ]; then
     TMPFILE="$(mktemp /tmp/swayshot_XXXXXX.png)"
-    trap 'rm -f "$TMPFILE"' EXIT
+    STAMP="$(mktemp /tmp/swayshot_stamp_XXXXXX)"
+    trap 'rm -f "$TMPFILE" "$STAMP"' EXIT
 
-    # get geometry from slurp first (user selects now)
     GEOM="$(slurp)"
 
-    # now wait if requested so the capture happens after the delay
     if [ "$DELAY" != "0" ]; then
         sleep "$DELAY"
     fi
 
-    # capture the previously selected geometry
     grim -g "$GEOM" "$TMPFILE"
+    touch "$STAMP"
 
-    # save button in swappy writes directly to $FILEPATH
-    swappy -f "$TMPFILE" -o "$FILEPATH" || true
+    # swappy saves into save_dir from its config when the save button is used
+    swappy -f "$TMPFILE" || true
 
-    # swappy closed without saving -> keep the unedited screenshot
-    if [ ! -s "$FILEPATH" ]; then
+    # Pick the newest file swappy saved during this session
+    SAVED="$(find "$SCREENSHOT_DIR" -maxdepth 1 -type f -name 'screenshot_*.png' \
+             -newer "$STAMP" -printf '%T@ %p\n' | sort -n | tail -n1 | cut -d' ' -f2-)"
+
+    if [ -n "$SAVED" ]; then
+        FILEPATH="$SAVED"
+    else
+        # Closed without saving -> keep the unedited screenshot
         cp "$TMPFILE" "$FILEPATH"
     fi
 
