@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 #
-# swayshot - very simple Screenshot helper for Sway
+# swayshot - Unified Screenshot helper for Sway
 #
-# Copyright (C) 2026 Johannes Kamprad
+# Copyright (C) 2025 Johannes Kamprad
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # needed packages: `sudo pacman -Syu --needed grim slurp swappy xdg-user-dirs wl-clipboard`
 # this tool let you select rectangle area of your screen (-s),
-# opens it in swappy to edit, and save it by simply closing the window (not with the save button)
+# opens it in swappy to edit, and save it under users screenshot path.
 # Or take a screenshot of all displays usding -a (all), and automatically saving it in user screenshot path
 
 set -e
@@ -76,3 +76,30 @@ if [ "$MODE" = "all" ]; then
     notify-send "Screenshot created" "here: $FILEPATH" -i "$FILEPATH"
     echo "Saved: $FILEPATH"
 
+elif [ "$MODE" = "select" ]; then
+    TMPFILE="$(mktemp /tmp/swayshot_XXXXXX.png)"
+    trap 'rm -f "$TMPFILE"' EXIT
+
+    # get geometry from slurp first (user selects now)
+    GEOM="$(slurp)"
+
+    # now wait if requested so the capture happens after the delay
+    if [ "$DELAY" != "0" ]; then
+        sleep "$DELAY"
+    fi
+
+    # capture the previously selected geometry
+    grim -g "$GEOM" "$TMPFILE"
+
+    # save button in swappy writes directly to $FILEPATH
+    swappy -f "$TMPFILE" -o "$FILEPATH" || true
+
+    # swappy closed without saving -> keep the unedited screenshot
+    if [ ! -s "$FILEPATH" ]; then
+        cp "$TMPFILE" "$FILEPATH"
+    fi
+
+    wl-copy < "$FILEPATH"
+    notify-send "Screenshot saved and copied to clipboard" "$FILEPATH" -i "$FILEPATH"
+    echo "Saved & copied: $FILEPATH"
+fi
