@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 #
-# swayshot - Unified Screenshot helper for Sway
+# swayshot - A simple screenshot helper for Sway
 #
 # Copyright (C) 2026 Johannes Kamprad
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# needed packages: `sudo pacman -Syu --needed grim slurp swappy xdg-user-dirs wl-clipboard`
-# this tool let you select rectangle area of your screen (-s),
-# opens it in swappy to edit, and save it under users screenshot path.
-# Or take a screenshot of all displays usding -a (all), and automatically saving it in user screenshot path
+# needed packages: `sudo pacman -Syu --needed grim slurp swappy wl-clipboard libnotify`
+# -s: select a region, edit it in swappy, save via swappy's save button
+# -a: screenshot of all displays, saved automatically
+# Screenshots are stored in swappy's save_dir (see ~/.config/swappy/config),
+# so swayshot and swappy always use the same location.
+# mostlikely ~/ (users home), for eos-sway it will use pictures/screenshot
 
 set -e
 
@@ -21,57 +23,53 @@ usage() {
     exit 1
 }
 
-# Default values
-DELAY=0
+# Resolve swappy's save_dir the same way swappy does
+get_swappy_save_dir() {
+    local conf raw dir candidate
+    for conf in "${XDG_CONFIG_HOME:-}/swappy/config" "$HOME/.config/swappy/config"; do
+        [ -f "$conf" ] || continue
+        raw="$(sed -n 's/^[[:space:]]*save_dir[[:space:]]*=[[:space:]]*//p' "$conf" | tail -n1)"
+        if [ -n "$raw" ]; then
+            # swappy expands save_dir with wordexp(), so mimic that (first word only)
+            dir="$(eval "set -- $raw; printf '%s' \"\$1\"")"
+            [ -n "$dir" ] && { printf '%s' "$dir"; return; }
+        fi
+        break
+    done
 
-# Parse arguments
-if [[ $# -lt 1 ]]; then
-    usage
-fi
+    # swappy defaults: first existing directory wins
+    for candidate in "${XDG_DESKTOP_DIR:-}" "${XDG_CONFIG_HOME:-}/Desktop" "$HOME/Desktop" "$HOME"; do
+        if [ -n "$candidate" ] && [ -d "$candidate" ]; then
+            printf '%s' "$candidate"
+            return
+        fi
+    done
+    printf '%s' "$HOME"
+}
+
+DELAY=0
+MODE=""
+
+[[ $# -lt 1 ]] && usage
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        -a|--all)
-            MODE="all"
-            shift
-            ;;
-        -s|--select)
-            MODE="select"
-            shift
-            ;;
-        -d|--delay)
-            DELAY="$2"
-            shift 2
-            ;;
-        *)
-            usage
-            ;;
+        -a|--all)    MODE="all"; shift ;;
+        -s|--select) MODE="select"; shift ;;
+        -d|--delay)  DELAY="$2"; shift 2 ;;
+        *)           usage ;;
     esac
 done
 
-if [ -z "$MODE" ]; then
-    usage
-fi
+[ -z "$MODE" ] && usage
 
-# Try to get the XDG Pictures directory using xdg-user-dirs
-PICTURES_DIR=$(xdg-user-dir PICTURES 2>/dev/null)
-if [ -z "$PICTURES_DIR" ]; then
-    PICTURES_DIR="$HOME/Pictures"
-fi
-
-SCREENSHOT_DIR="$PICTURES_DIR/screenshots"
+SCREENSHOT_DIR="$(get_swappy_save_dir)"
 mkdir -p "$SCREENSHOT_DIR"
-DATE=$(date '+%Y-%m-%d_%H-%M-%S')
-FILENAME="screenshot_$DATE.png"
-FILEPATH="$SCREENSHOT_DIR/$FILENAME"
+FILEPATH="$SCREENSHOT_DIR/screenshot_$(date '+%Y-%m-%d_%H-%M-%S').png"
 
 if [ "$MODE" = "all" ]; then
-    # If delay set, sleep BEFORE taking the screenshot for "all" mode
-    if [ "$DELAY" != "0" ]; then
-        sleep "$DELAY"
-    fi
+    [ "$DELAY" != "0" ] && sleep "$DELAY"
 
-    # Screenshot all screens
     grim "$FILEPATH"
     notify-send "Screenshot created" "here: $FILEPATH" -i "$FILEPATH"
     echo "Saved: $FILEPATH"
@@ -81,26 +79,26 @@ elif [ "$MODE" = "select" ]; then
     STAMP="$(mktemp /tmp/swayshot_stamp_XXXXXX)"
     trap 'rm -f "$TMPFILE" "$STAMP"' EXIT
 
+    # get geometry from slurp first (user selects now)
     GEOM="$(slurp)"
 
-    if [ "$DELAY" != "0" ]; then
-        sleep "$DELAY"
-    fi
+    # wait if requested so the capture happens after the delay
+    [ "$DELAY" != "0" ] && sleep "$DELAY"
 
     grim -g "$GEOM" "$TMPFILE"
     touch "$STAMP"
 
-    # swappy saves into save_dir from its config when the save button is used
+    # swappy's save button writes into save_dir
     swappy -f "$TMPFILE" || true
 
-    # Pick the newest file swappy saved during this session
-    SAVED="$(find "$SCREENSHOT_DIR" -maxdepth 1 -type f -name 'screenshot_*.png' \
-             -newer "$STAMP" -printf '%T@ %p\n' | sort -n | tail -n1 | cut -d' ' -f2-)"
+    # pick the newest image swappy saved during this session
+    SAVED="$(find "$SCREENSHOT_DIR" -maxdepth 1 -type f -name '*.png' -newer "$STAMP" \
+             -printf '%T@ %p\n' | sort -n | tail -n1 | cut -d' ' -f2-)"
 
     if [ -n "$SAVED" ]; then
         FILEPATH="$SAVED"
     else
-        # Closed without saving -> keep the unedited screenshot
+        # closed without saving -> keep the unedited screenshot
         cp "$TMPFILE" "$FILEPATH"
     fi
 
