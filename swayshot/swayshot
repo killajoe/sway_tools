@@ -63,6 +63,12 @@ done
 
 [ -z "$MODE" ] && usage
 
+# swappy >= 1.9.0 no longer runs commands in save_dir, so provide the localized path via env
+if [ -z "${XDG_PICTURES_DIR:-}" ] && command -v xdg-user-dir >/dev/null; then
+    XDG_PICTURES_DIR="$(xdg-user-dir PICTURES)"
+fi
+export XDG_PICTURES_DIR
+
 SCREENSHOT_DIR="$(get_swappy_save_dir)"
 mkdir -p "$SCREENSHOT_DIR"
 FILEPATH="$SCREENSHOT_DIR/screenshot_$(date '+%Y-%m-%d_%H-%M-%S').png"

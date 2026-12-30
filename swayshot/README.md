@@ -72,13 +72,19 @@ To save them into `~/Pictures/screenshots` use this swappy config
 ```ini
 # $HOME/.config/swappy/config
 [Default]
-save_dir=$(xdg-user-dir PICTURES)/screenshots
+save_dir=${XDG_PICTURES_DIR:-$HOME/Pictures}/screenshots
 save_filename_format=screenshot_%Y-%m-%d_%H-%M-%S.png
 early_exit=true
 ```
 
-`$(xdg-user-dir PICTURES)` also works with localized picture folders (needs `xdg-user-dirs`).
+swayshot sets `XDG_PICTURES_DIR` for swappy, so this also works with localized picture folders (needs `xdg-user-dirs`).
+If you start swappy without swayshot and `XDG_PICTURES_DIR` is not set in your session, `~/Pictures/screenshots` is used.
 If you prefer a fixed path, use `save_dir=$HOME/Pictures/screenshots` instead.
+
+**Note:** swappy 1.9.0 and newer no longer runs commands in `save_dir`.
+If your config still has `save_dir=$(xdg-user-dir PICTURES)/screenshots`, replace it with the line above.
+Otherwise swappy ignores it and saves to its default directory (usually `$HOME`),
+and swayshot keeps only the unedited screenshot.
 
 The directory gets created if it does not exist.
 
