@@ -1,0 +1,81 @@
+#!/usr/bin/python3
+
+# swaycast-tray - tray icon for swaycast (pause / stop / abort)
+#
+# Copyright (C) 2026 joekamprad
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# needed packages: sudo pacman -Syu --needed python-gobject libayatana-appindicator
+# Started by swaycast itself, not meant to be run by hand.
+# usage: swaycast-tray <state file> <path to swaycast>
+
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+try:
+    gi.require_version("AyatanaAppIndicator3", "0.1")
+    from gi.repository import AyatanaAppIndicator3 as AppIndicator
+except (ValueError, ImportError):
+    gi.require_version("AppIndicator3", "0.1")
+    from gi.repository import AppIndicator3 as AppIndicator
+from gi.repository import GLib, Gtk
+
+STATE_FILE, SWAYCAST = sys.argv[1:3]
+
+# state: (icon, title, label of the pause entry)
+STATES = {
+    "recording": ("media-record", "Screencast running", "Pause"),
+    "paused": ("media-playback-pause", "Screencast paused", "Resume"),
+}
+
+
+def run(_item, command):
+    subprocess.Popen(["bash", SWAYCAST, command])
+
+
+def add_entry(menu, label, command):
+    item = Gtk.MenuItem(label=label)
+    item.connect("activate", run, command)
+    menu.append(item)
+    return item
+
+
+menu = Gtk.Menu()
+pause_item = add_entry(menu, "Pause", "pause")
+add_entry(menu, "Stop and save", "stop")
+menu.append(Gtk.SeparatorMenuItem())
+add_entry(menu, "Abort and discard", "abort")
+menu.show_all()
+
+indicator = AppIndicator.Indicator.new(
+    "swaycast", "media-record", AppIndicator.IndicatorCategory.APPLICATION_STATUS
+)
+indicator.set_menu(menu)
+indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+
+current = None
+
+
+def update():
+    """Follow the state file, quit as soon as swaycast has removed it."""
+    global current
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            state = f.read().strip()
+    except FileNotFoundError:
+        Gtk.main_quit()
+        return False
+    if state in STATES and state != current:
+        icon, title, label = STATES[state]
+        indicator.set_icon_full(icon, title)
+        indicator.set_title(title)
+        pause_item.set_label(label)
+        current = state
+    return True
+
+
+GLib.timeout_add(300, update)
+Gtk.main()

@@ -9,6 +9,8 @@
 # this tool lets you select rectangle area of your screen [swaycast], and start recording that area.
 # to also include audio use [swaycast audio]  (automatic: mic + desktop sound mixed, if available)
 # to stop press [swaycast stop] or use: swaycast stop
+# to pause/resume use: swaycast pause - to throw the recording away use: swaycast abort
+# optional tray icon (needs swaycast-tray in the same folder): sudo pacman -Syu --needed python-gobject libayatana-appindicator
 # help: swaycast help
 
 LOGFILE="/tmp/swaycast.log"
@@ -20,6 +22,14 @@ exec >>"$LOGFILE" 2>&1
 
 PIDFILE="/tmp/wf-recorder.pid"
 MIX_SINK="swaycast_mix"
+
+# Control files of the running instance (used by stop/pause/abort and the tray icon)
+RUNDIR="${XDG_RUNTIME_DIR:-/tmp}"
+MAIN_PIDFILE="$RUNDIR/swaycast.pid"
+STATEFILE="$RUNDIR/swaycast.state"
+FIFO="$RUNDIR/swaycast.fifo"
+SCRIPT=$(realpath "$0")
+TRAY="$(dirname "$SCRIPT")/swaycast-tray"
 
 # === Check required dependencies ===
 REQUIRED_PKGS=(slurp wf-recorder xdg-user-dirs libnotify libpulse)
@@ -53,7 +63,7 @@ Source: https://github.com/killajoe/sway_tools/tree/main/swaycast
 Copyright (C) 2025 joekamprad
 License: GPL-3.0-or-later
 
-Usage: swaycast [audio [auto|mic|desktop]|stop|help]
+Usage: swaycast [audio [auto|mic|desktop]|pause|stop|abort|help]
 
 Options:
   audio            Record with audio, source is detected automatically:
@@ -61,13 +71,17 @@ Options:
                    otherwise whatever is available, otherwise video only
   audio mic        Record microphone only
   audio desktop    Record desktop sound only
-  stop             Stop current recording
+  pause            Pause current recording, use it again to resume
+  stop             Stop current recording and save it
+  abort            Stop current recording and delete it
   help             Show this help message
 
 Notes:
   - Use '--release' in Sway keybindings to avoid multiple slurp overlays
   - Notifications are handled with notify-send
   - Use headphones when mixing mic + desktop sound to avoid echo
+  - Tray icon (pause, stop, abort) is shown if swaycast-tray is in the same
+    folder and python-gobject + libayatana-appindicator are installed
   - Log file: /tmp/swaycast.log
 
 Example Sway config bindings:
@@ -81,6 +95,8 @@ bindsym --release $mod+Shift+a exec $HOME/.config/sway/scripts/swaycast audio
 # Stop recording
 bindsym --release $mod+Shift+x exec $HOME/.config/sway/scripts/swaycast stop
 
+# Optional, choose free keys for: swaycast pause / swaycast abort
+
 EOF
       exit 0
       ;;
@@ -93,7 +109,7 @@ EOF
           ;;
       esac
       ;;
-    stop)
+    stop|pause|abort)
       ;;
     *)
       echo "Error: Unknown option '$CMD'" >&4
@@ -102,24 +118,32 @@ EOF
   esac
 fi
 
-# --- Stop recording ---
-if [[ "$CMD" == "stop" ]]; then
-  PID=$(cat "$PIDFILE" 2>/dev/null)
-  if [[ -n "$PID" ]] && kill -0 "$PID" 2>/dev/null; then
-    # SIGINT lets wf-recorder finalize the file properly.
-    # The running swaycast instance does the cleanup and final notification.
-    kill -INT "$PID"
-    notify-send -i media-playback-stop "Screencast stopped" "finalizing file, please wait..."
-  else
-    rm -f "$PIDFILE"
+# PID of the running swaycast instance, empty if there is none
+running_instance() {
+  local pid
+  pid=$(cat "$MAIN_PIDFILE" 2>/dev/null)
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && echo "$pid"
+}
+
+# --- Stop, pause/resume or abort recording ---
+if [[ "$CMD" == "stop" || "$CMD" == "pause" || "$CMD" == "abort" ]]; then
+  if [[ -z "$(running_instance)" ]]; then
     notify-send -i dialog-error "No running Screencast found"
+    exit 0
+  fi
+  # Tell the running instance what to do, it does the cleanup and notifications.
+  # SIGINT lets wf-recorder finalize the file properly (not running while paused).
+  echo "$CMD" > "$FIFO"
+  PID=$(cat "$PIDFILE" 2>/dev/null)
+  [[ -n "$PID" ]] && kill -INT "$PID" 2>/dev/null
+  if [[ "$CMD" == "stop" ]]; then
+    notify-send -i media-playback-stop "Screencast stopped" "finalizing file, please wait..."
   fi
   exit 0
 fi
 
 # --- Refuse to start twice ---
-OLD_PID=$(cat "$PIDFILE" 2>/dev/null)
-if [[ -n "$OLD_PID" ]] && kill -0 "$OLD_PID" 2>/dev/null; then
+if [[ -n "$(running_instance)" ]]; then
   notify-send -i dialog-warning "Screencast already running" "stop it first with: swaycast stop"
   exit 1
 fi
@@ -181,13 +205,18 @@ setup_mix() {
 
 # --- Cleanup (runs on every exit of the recording instance) ---
 PID=""
+TRAY_PID=""
 cleanup() {
   if [[ -n "$PID" ]] && kill -0 "$PID" 2>/dev/null; then
     kill -INT "$PID" 2>/dev/null
     wait "$PID" 2>/dev/null
   fi
   unload_mix
-  rm -f "$PIDFILE"
+  [[ -n "$TRAY_PID" ]] && kill "$TRAY_PID" 2>/dev/null
+  # Only remove the control files if they are ours
+  if [[ "$(cat "$MAIN_PIDFILE" 2>/dev/null)" == "$$" ]]; then
+    rm -f "$PIDFILE" "$MAIN_PIDFILE" "$STATEFILE" "$FIFO"
+  fi
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
@@ -251,23 +280,57 @@ if [[ "$CMD" == "audio" ]]; then
 fi
 
 # --- Start recorder; returns 0 if it is still alive after a short moment ---
+# $1 = target file, remaining arguments are passed to wf-recorder
 start_recorder() {
-  wf-recorder -g "$GEOM" -f "$TARGET" "$@" &
+  local file="$1"
+  shift
+  wf-recorder -g "$GEOM" -f "$file" "$@" 5>&- &
   PID=$!
   echo "$PID" > "$PIDFILE"
   sleep 1
-  kill -0 "$PID" 2>/dev/null
+  # Also fine if it is already gone because of a waiting stop/pause/abort
+  kill -0 "$PID" 2>/dev/null || read -r -t 0 -u 5
 }
 
-if ! start_recorder "${AUDIO_ARGS[@]}"; then
+# Join all parts of a paused recording into $TARGET without re-encoding
+join_parts() {
+  local list="$RUNDIR/swaycast.list" joined="${TARGET%.mp4}.joined.mp4" part
+  for part in "${PARTS[@]}"; do
+    [[ -s "$part" ]] && printf "file '%s'\n" "${part//\'/\'\\\'\'}"
+  done > "$list"
+  if ffmpeg -nostdin -hide_banner -loglevel warning -y \
+       -f concat -safe 0 -i "$list" -c copy "$joined"; then
+    rm -f "${PARTS[@]}" "$list"
+    mv "$joined" "$TARGET"
+  else
+    rm -f "$joined" "$list"
+    return 1
+  fi
+}
+
+# --- Take over as the running instance ---
+if [[ -n "$(running_instance)" ]]; then
+  notify-send -i dialog-warning "Screencast already running" "stop it first with: swaycast stop"
+  exit 1
+fi
+echo "$$" > "$MAIN_PIDFILE"
+rm -f "$FIFO"
+mkfifo -m 600 "$FIFO"
+exec 5<>"$FIFO"
+
+# wf-recorder cannot pause, so every resume records a new part
+PARTS=("$TARGET")
+
+if ! start_recorder "$TARGET" "${AUDIO_ARGS[@]}"; then
   if (( ${#AUDIO_ARGS[@]} > 0 )); then
     # Audio setup failed, retry once without audio instead of giving up
     echo "wf-recorder failed with audio, retrying without audio"
     unload_mix
     rm -f "$TARGET"
+    AUDIO_ARGS=()
     AUDIO_DESC=""
     notify-send -u normal -i dialog-warning "Screencast: audio failed" "Retrying with video only"
-    if ! start_recorder; then
+    if ! start_recorder "$TARGET"; then
       notify-send -u critical -i dialog-error "Screencast failed" "see $LOGFILE"
       exit 1
     fi
@@ -277,15 +340,58 @@ if ! start_recorder "${AUDIO_ARGS[@]}"; then
   fi
 fi
 
-if [[ -n "$AUDIO_DESC" ]]; then
-  notify-send -i media-record "Screencast running ($AUDIO_DESC)" "stop with shortcut <b>mod+shift+X</b> or kill $PID"
-else
-  notify-send -i media-record "Screencast running" "stop with shortcut <b>mod+shift+X</b> or kill $PID"
+echo recording > "$STATEFILE"
+
+# --- Tray icon (optional, recording works the same without it) ---
+if [[ -f "$TRAY" ]]; then
+  /usr/bin/python3 "$TRAY" "$STATEFILE" "$SCRIPT" 5>&- &
+  TRAY_PID=$!
 fi
 
-# Wait for recording to finish (wf-recorder has closed the file when it exits)
-wait "$PID"
-PID=""
+if [[ -n "$AUDIO_DESC" ]]; then
+  notify-send -i media-record "Screencast running ($AUDIO_DESC)" "stop with tray icon, shortcut <b>mod+shift+X</b> or kill $PID"
+else
+  notify-send -i media-record "Screencast running" "stop with tray icon, shortcut <b>mod+shift+X</b> or kill $PID"
+fi
+
+# --- Main loop: runs until stop or abort ---
+while true; do
+  # Wait for recorder to finish (wf-recorder has closed the file when it exits)
+  wait "$PID"
+  PID=""
+  rm -f "$PIDFILE"
+
+  # No command waiting: wf-recorder ended by itself or was killed, save what we have
+  read -r -t 0.2 -u 5 ACTION || ACTION="stop"
+  [[ "$ACTION" == "pause" ]] || break
+
+  echo paused > "$STATEFILE"
+  notify-send -i media-playback-pause "Screencast paused" "resume with tray icon or: swaycast pause"
+
+  # Blocks until the next command: pause = resume, anything else ends the recording
+  read -r -u 5 ACTION
+  [[ "$ACTION" == "pause" ]] || break
+
+  PART="${TARGET%.mp4}.part$(( ${#PARTS[@]} + 1 )).mp4"
+  PARTS+=("$PART")
+  if ! start_recorder "$PART" "${AUDIO_ARGS[@]}"; then
+    notify-send -u critical -i dialog-error "Screencast: resume failed" "saving what was recorded so far, see $LOGFILE"
+    ACTION="stop"
+    break
+  fi
+  echo recording > "$STATEFILE"
+done
+
+if [[ "$ACTION" == "abort" ]]; then
+  rm -f "${PARTS[@]}"
+  notify-send -i edit-delete "Screencast aborted" "recording was deleted"
+  exit 0
+fi
+
+if (( ${#PARTS[@]} > 1 )) && ! join_parts; then
+  notify-send -u critical -i dialog-error "Screencast: joining the parts failed" "the single parts are kept in $SCREENCAST_DIR"
+  exit 1
+fi
 
 # Final notification (different text if audio was enabled)
 if [[ -n "$AUDIO_DESC" ]]; then
